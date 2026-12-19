@@ -3,8 +3,10 @@ CodeMage - AI驱动的AstrBot插件生成器
 根据用户描述自动生成AstrBot插件
 """
 
+import asyncio
 import hashlib
 import os
+from datetime import datetime
 from typing import Any
 
 from astrbot.api import AstrBotConfig, logger
@@ -37,34 +39,19 @@ class CodeMagePlugin(Star):
 
         self.logger = logger
 
-        self._handoff = None
         self._work_dir = None
         self._astrbot_root = None
+        self._generation_task = None
 
-        generation_mode = config.get("generation_mode", "agent")
-        if generation_mode == "agent":
-            self._init_agent_mode()
-
-        self._validate_config()
-
-    def _init_agent_mode(self):
-        from .agent_mode import register_codemage_agent
 
         self._astrbot_root = get_astrbot_root()
-
         data_path = get_astrbot_data_path()
         self._work_dir = os.path.join(
             data_path, "plugin_data", "astrbot_plugin_codemage", "plugin"
         )
         os.makedirs(self._work_dir, exist_ok=True)
 
-        self._handoff = register_codemage_agent(
-            context=self.context,
-            config=self.config,
-            installer=self.installer,
-            work_dir=self._work_dir,
-            astrbot_root=self._astrbot_root,
-        )
+        self._validate_config()
 
     @property
     def _is_agent_mode(self) -> bool:
@@ -229,16 +216,47 @@ class CodeMagePlugin(Star):
             self.logger.error(f"插件生成过程中发生错误: {str(e)}")
             yield event.plain_result(f"插件生成失败：{str(e)}")
 
+    async def _read_generation_status(self) -> dict | None:
+        """读取最近一次生成任务状态（KV持久化）"""
+        try:
+            return await self.get_kv_data("codemage:agent_status", None)
+        except Exception as e:
+            self.logger.warning(f"读取生成状态失败: {str(e)}")
+            return None
+
+    async def _write_generation_status(self, status: dict):
+        try:
+            await self.put_kv_data("codemage:agent_status", status)
+        except Exception as e:
+            self.logger.warning(f"保存生成状态失败: {str(e)}")
+
     @filter.command("插件生成状态", alias={"plugin_status"})
     async def plugin_status(self, event: AstrMessageEvent):
-        if self._is_agent_mode:
-            yield event.plain_result("当前为 Agent 模式，不支持此命令")
-            return
         """查看插件生成器状态"""
-        # 获取当前生成状态
-        current_status = self.plugin_generator.get_current_status()
+        status = await self._read_generation_status()
+        if status:
+            state_names = {
+                "running": "进行中",
+                "success": "成功",
+                "failed": "失败",
+            }
+            lines = [
+                "最近插件生成任务状态：",
+                f"- 状态：{state_names.get(status.get('state'), status.get('state', '未知'))}",
+                f"- 描述：{str(status.get('description', ''))[:60]}",
+                f"- 插件名称：{status.get('plugin_name') or '未知'}",
+                f"- 模式：{status.get('mode', '未知')}",
+                f"- 开始时间：{status.get('started_at', '未知')}",
+            ]
+            if status.get("finished_at"):
+                lines.append(f"- 结束时间：{status['finished_at']}")
+            if status.get("error"):
+                lines.append(f"- 错误：{status['error']}")
+            yield event.plain_result("\n".join(lines))
+            return
 
-        # 当前生成步骤信息
+        # 回退：pipeline 模式的内存状态
+        current_status = self.plugin_generator.get_current_status()
         if current_status["is_generating"]:
             status_info = f"""
 当前插件生成状态：
@@ -250,9 +268,83 @@ class CodeMagePlugin(Star):
 - 开始时间：{current_status.get("start_time", "未知")}
             """.strip()
         else:
-            status_info = "当前没有正在进行的插件生成任务"
-
+            status_info = "当前没有插件生成任务记录"
         yield event.plain_result(status_info)
+
+    @filter.llm_tool(name="query_generation_status")
+    async def query_generation_status_tool(
+        self, event: AstrMessageEvent
+    ) -> dict[str, Any]:
+        """查询最近一次插件生成任务的状态
+
+        Returns:
+            dict: 生成任务状态（state/description/plugin_name/started_at/finished_at/error/mode）
+        """
+        if not self.config.get("enable_function_call", True):
+            return {"error": "函数调用未启用"}
+        if not self._check_admin_permission(event):
+            return {"error": "仅管理员可以使用此功能"}
+        status = await self._read_generation_status()
+        if not status:
+            return {"state": "none", "message": "当前没有插件生成任务记录"}
+        return status
+
+    async def _run_generation_background(
+        self, event: AstrMessageEvent, plugin_description: str
+    ):
+        """后台执行插件生成，结束后写KV状态并主动推送结果"""
+        mode = "agent" if self._is_agent_mode else "pipeline"
+        status = {
+            "state": "running",
+            "description": plugin_description,
+            "plugin_name": None,
+            "error": None,
+            "started_at": datetime.now().isoformat(timespec="seconds"),
+            "finished_at": None,
+            "mode": mode,
+        }
+        await self._write_generation_status(status)
+        result: dict = {}
+        try:
+            if self._is_agent_mode:
+                from .agent_mode import run_agent_mode
+
+                result = await run_agent_mode(
+                    context=self.context,
+                    config=self.config,
+                    event=event,
+                    description=plugin_description,
+                    installer=self.installer,
+                    work_dir=self._work_dir,
+                    astrbot_root=self._astrbot_root,
+                )
+            else:
+                result = await self.plugin_generator.generate_plugin_flow(
+                    plugin_description, event
+                )
+        except Exception as e:
+            self.logger.error(f"后台插件生成失败: {str(e)}", exc_info=True)
+            result = {"success": False, "error": str(e)}
+
+        if result.get("success"):
+            status["state"] = "success"
+            status["plugin_name"] = result.get("plugin_name")
+            message = f"插件生成成功！\n插件名称：{result.get('plugin_name', '未知')}"
+            if result.get("installed"):
+                message += f"\n安装状态：{'已安装' if result.get('install_success') else '安装失败'}"
+                if not result.get("install_success"):
+                    message += f"\n安装错误：{result.get('install_error', '未知错误')}"
+        else:
+            status["state"] = "failed"
+            status["error"] = result.get("error", "未知错误")
+            message = f"插件生成失败：{status['error']}"
+        status["finished_at"] = datetime.now().isoformat(timespec="seconds")
+        await self._write_generation_status(status)
+
+        try:
+            await event.send(event.plain_result(message))
+        except Exception as e:
+            self.logger.warning(f"推送生成结果失败: {str(e)}")
 
     @filter.llm_tool(name="generate_plugin")
     async def generate_plugin_tool(
@@ -273,26 +365,19 @@ class CodeMagePlugin(Star):
         if not self._check_admin_permission(event):
             return {"error": "仅管理员可以使用此功能"}
 
-        try:
-            if self._is_agent_mode:
-                from .agent_mode import run_agent_mode
+        if self._generation_task is not None and not self._generation_task.done():
+            return {
+                "success": False,
+                "error": "已有插件生成任务正在进行，请稍后用 query_generation_status 或 /插件生成状态 查看进度",
+            }
 
-                return await run_agent_mode(
-                    context=self.context,
-                    config=self.config,
-                    event=event,
-                    description=plugin_description,
-                    installer=self.installer,
-                    work_dir=self._work_dir,
-                    astrbot_root=self._astrbot_root,
-                )
-            result = await self.plugin_generator.generate_plugin_flow(
-                plugin_description, event
-            )
-            return result
-        except Exception as e:
-            self.logger.error(f"函数调用生成插件失败: {str(e)}")
-            return {"error": str(e)}
+        self._generation_task = asyncio.create_task(
+            self._run_generation_background(event, plugin_description)
+        )
+        return {
+            "success": True,
+            "message": "插件生成已开始，可通过 query_generation_status 工具或 /插件生成状态 获取进度，完成后会主动通知",
+        }
 
     @filter.command("密码转md5")
     async def md5_convert(self, event: AstrMessageEvent, password: str = ""):
@@ -605,9 +690,10 @@ class CodeMagePlugin(Star):
             yield event.plain_result(f"查询失败：{str(e)}")
 
     async def terminate(self):
-        if self._handoff is not None:
-            from .agent_mode import unregister_codemage_agent
-
-            unregister_codemage_agent(self._handoff)
-            self.logger.info("CodeMage Agent 模式已注销 SubAgent")
+        if (
+            self._generation_task is not None
+            and not self._generation_task.done()
+        ):
+            self._generation_task.cancel()
+            self.logger.info("已取消进行中的插件生成任务")
         self.logger.info("CodeMage插件已卸载")

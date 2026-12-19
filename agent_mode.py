@@ -4,11 +4,8 @@ import re
 from astrbot.api import logger
 from astrbot.api.event import AstrMessageEvent
 from astrbot.api.star import Context
-from astrbot.core.agent.agent import Agent
-from astrbot.core.agent.handoff import HandoffTool
 from astrbot.core.agent.tool import FunctionTool, ToolSet
 from astrbot.core.astr_agent_tool_exec import FunctionToolExecutor
-from astrbot.core.provider.register import llm_tools
 
 try:
     from astrbot.core.tools.web_search_tools import (
@@ -155,44 +152,8 @@ repo: https://github.com/xxx/xxx
     return prompt
 
 
-def register_codemage_agent(
-    context: Context,
-    config,
-    installer,
-    work_dir: str,
-    astrbot_root: str,
-) -> HandoffTool:
-    auto_approve = config.get("auto_approve", False)
-    negative_prompt = config.get("negative_prompt", "")
-
-    system_prompt = _build_system_prompt(
-        work_dir=work_dir,
-        astrbot_root=astrbot_root,
-        negative_prompt=negative_prompt,
-        allow_ask_user=not auto_approve,
-    )
-
-    custom_tools = build_custom_tools(
-        installer, work_dir, allow_ask_user=not auto_approve
-    )
-    web_tools = _resolve_web_search_tools(context)
-    tools = list(_BUILTIN_TOOL_NAMES) + web_tools + custom_tools
-
-    agent = Agent(name="codemage", instructions=system_prompt, tools=tools)
-    handoff = HandoffTool(agent=agent)
-
-    provider_id = config.get("llm_provider_id")
-    if provider_id:
-        handoff.provider_id = provider_id
-
-    llm_tools.func_list.append(handoff)
-
-    return handoff
 
 
-def unregister_codemage_agent(handoff: HandoffTool) -> None:
-    if handoff in llm_tools.func_list:
-        llm_tools.func_list.remove(handoff)
 
 
 def _build_toolset_for_command(
